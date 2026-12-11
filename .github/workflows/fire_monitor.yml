@@ -1,810 +1,255 @@
-# 新北災訊E點通（樹林區）LINE 自動監控程式
-
-#!/usr/bin/env python3# -*- coding: utf-8 -*-"""
-新北災訊E點通（樹林區消防火災事故）即時監控與 LINE 推播系統
------------------------------------------------------------------
-架構與執行邏輯說明：
-1. 監控來源：新北災訊E點通 (https://e.ntpc.gov.tw/news-info/rescue)
-   由於該網站為前端 JavaScript 動態渲染 (SPA)，本程式使用 Playwright 無頭瀏覽器
-   攔截網路 API 封包（JSON）並同時備援解析渲染後的 DOM 結構，確保穩定取得即時案件。
-2. 篩選條件：地點位於「樹林區」且類型屬於消防/火災相關事故。
-3. 唯一識別與去重：
-   - 優先擷取官方資料中的案件唯一編號（如 case_id / id / 案號）。
-   - 若網站無提供案件編號，則自動以「發生時間|案件地點|案件類型」產生 SHA-256 雜湊指紋。
-4. 狀態保存與重試機制（GitHub 同步）：
-   - 歷史紀錄與狀態儲存於 `data/notified_cases.json`。
-   - 僅在 LINE Messaging API 回傳 HTTP 200 成功後，才將該案件寫入已通知清單；
-     若推播失敗，則不標記為已通知，留待 5 分鐘後的下一次排程自動重試。
-5. LINE Flex Message 視覺卡片與 Google 地圖導航：
-   - 火災事故採用高辨識度紅底告警標頭的 Flex Message 卡片推播，並自動依據
-     「新北市樹林區 + 案件地點」產生 URL 編碼的 Google Maps 導航連結按鈕。
-   - 系統異常則使用黃/橘色警示 Flex Message 卡片通知管理員。
-6. 異常處理與系統告警：
-   - 程式執行異常或連續抓取失敗時，將詳細堆疊寫入 `logs/error.log`，
-     並主動透過 LINE 發送「系統異常告警」給管理員。
-
-=================================================================
-【部署與 GitHub Actions 設定指南】
-請在您的 GitHub Repository 中建立以下檔案結構：
-├── monitor.py                         (即本程式碼檔案)
-├── requirements.txt                   (請填入: playwright\nrequests\nbeautifulsoup4)
-├── data/
-│   └── notified_cases.json            (初始內容可為 {})
-├── logs/
-│   └── error.log                      (系統錯誤紀錄檔)
-└── .github/workflows/
-    └── fire_monitor.yml               (請建立此 YAML 檔，內容如下方註解所示)
-
---- .github/workflows/fire_monitor.yml 範例 ---
-name: New Taipei Shulin Fire Monitor
+name: Shulin Fire Monitor
 
 on:
-  schedule:
-    # 每 5 分鐘執行一次（GitHub Actions 排程最小間隔為 5 分鐘）
-    - cron: '*/5 * * * *'
-  workflow_dispatch: # 允許手動於 GitHub 介面測試觸發
+schedule:
+- cron: '*/5 * * * *'
+workflow_dispatch:
 
 permissions:
-  contents: write # 允許將歷史紀錄與錯誤日誌自動 Commit 回 Repository
+contents: write
 
 jobs:
-  monitor:
-    runs-on: ubuntu-latest
-    timeout-minutes: 4 # 避免單次執行超時與下次排程重疊
-
-    steps:
-      - name: 檢出程式碼 (Checkout)
-        uses: actions/checkout@v4
-
-      - name: 設定 Python 3.11 環境
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
-      - name: 安裝 Python 套件與 Chromium 瀏覽器
-        run: |
-          pip install -r requirements.txt
-          playwright install chromium
-          playwright install-deps chromium
-
-      - name: 執行樹林區消防火災監控腳本
-        env:
-          LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
-          LINE_TARGET_ID: ${{ secrets.LINE_TARGET_ID }}
-          LINE_ADMIN_ID: ${{ secrets.LINE_ADMIN_ID }}
-        run: python monitor.py
-
-      - name: 將歷史紀錄與錯誤日誌保存至 GitHub
-        if: always() # 無論監控成功或發生異常，皆保存最新紀錄檔
-        run: |
-          git config --local user.email "github-actions[bot]@users.noreply.github.com"
-          git config --local user.name "github-actions[bot]"
-          git add data/ logs/
-          if ! git diff --staged --quiet; then
-            git commit -m "chore(monitor): 更新樹林區消防監控歷史與日誌 [skip ci]"
-            git push
-          fi
-================================================================="""
-import osimport reimport jsonimport hashlibimport loggingimport tracebackfrom urllib.parse import quotefrom datetime import datetime, timezone, timedeltafrom typing import List, Dict, Any, Optional
-import requestsfrom bs4 import BeautifulSoupfrom playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
-# =================================================================# 全域設定與常數定義# =================================================================TARGET_URLS = [
-    "https://e.ntpc.gov.tw/news-info/rescue",    # 新北災訊E點通 - 即時救援頁面
-    "https://e.ntpc.gov.tw/news-info/disaster"   # 新北災訊E點通 - 目前災害頁面（雙重保險）
-]
-# 監控篩選條件TARGET_DISTRICT = "樹林區"# 火災與消防相關關鍵字（排除純一般急病救護；若需包含所有消防出勤可自行調整）FIRE_KEYWORDS = ["火警", "火災", "燃燒", "冒煙", "火煙", "氣爆", "消防", "一氧化碳", "化學災害"]EXCLUDE_KEYWORDS = ["一般救護", "急病救護", "車禍救護"]  # 若只想收火災類，可過濾純救護
-# 檔案路徑設定（對應 GitHub Repository 目錄結構）DATA_DIR = "data"LOGS_DIR = "logs"HISTORY_FILE = os.path.join(DATA_DIR, "notified_cases.json")ERROR_LOG_FILE = os.path.join(LOGS_DIR, "error.log")STATE_FILE = os.path.join(DATA_DIR, "system_state.json")
-# LINE Messaging API 設定（從 GitHub Secrets 環境變數讀取）LINE_PUSH_API = "https://api.line.me/v2/bot/message/push"LINE_CHANNEL_ACCESS_TOKEN = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "").strip()# 接收通知的對象 ID（可以是個人 User ID、群組 Group ID 或聊天室 Room ID）LINE_TARGET_ID = os.environ.get("LINE_TARGET_ID", "").strip()# 系統異常通知管理員 ID（若未單獨設定，預設發送給 LINE_TARGET_ID）LINE_ADMIN_ID = os.environ.get("LINE_ADMIN_ID", "").strip() or LINE_TARGET_ID
-# 台灣時區 (UTC+8)TW_TZ = timezone(timedelta(hours=8))
-
-# =================================================================# 日誌與檔案初始化工具# =================================================================def setup_environment() -> logging.Logger:
-    """建立必要目錄並設定同時輸出至終端機與 logs/error.log 的日誌器"""
-    os.makedirs(DATA_DIR, exist_ok=True)
-    os.makedirs(LOGS_DIR, exist_ok=True)
-
-    logger = logging.getLogger("ShulinFireMonitor")
-    logger.setLevel(logging.INFO)
-
-    # 避免重複加入 Handler
-    if not logger.handlers:
-        formatter = logging.Formatter(
-            fmt="%(asctime)s [%(levelname)s] %(message)s",
-            datefmt="%Y-%m-%d %H:%M:%S"
-        )
-        # 終端機輸出 (INFO 以上)
-        console_handler = logging.StreamHandler()
-        console_handler.setLevel(logging.INFO)
-        console_handler.setFormatter(formatter)
-        logger.addHandler(console_handler)
-
-        # 錯誤紀錄檔輸出 (ERROR 以上持久化至 GitHub)
-        file_handler = logging.FileHandler(ERROR_LOG_FILE, encoding="utf-8")
-        file_handler.setLevel(logging.ERROR)
-        file_handler.setFormatter(formatter)
-        logger.addHandler(file_handler)
-
-    return logger
-
-logger = setup_environment()
-
-def get_tw_now_str() -> str:
-    """取得目前台灣時間字串 (YYYY-MM-DD HH:MM:SS)"""
-    return datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M:%S")
-
-def load_json_file(filepath: str, default: Any) -> Any:
-    """安全讀取 JSON 檔案，若檔案不存在或格式損毀則回傳預設值"""
-    if not os.path.exists(filepath):
-        return default
-    try:
-        with open(filepath, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception as e:
-        logger.error(f"讀取 JSON 檔案失敗 ({filepath}): {e}")
-        return default
-
-def save_json_file(filepath: str, data: Any) -> None:
-    """以美觀且保留繁體中文的方式寫入 JSON 檔案"""
-    with open(filepath, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-
-# =================================================================# LINE Messaging API 與 Flex Message 卡片建構模組# =================================================================def build_google_maps_nav_url(location: str) -> str:
-    """
-    將發生地點轉換為一鍵開啟 Google 地圖導航的標準連結。
-    若地點字串未包含新北市，自動補上「新北市樹林區」提升地圖定位精準度。
-    """
-    clean_loc = location.strip()
-    if "新北" not in clean_loc and "樹林" not in clean_loc:
-        query_addr = f"新北市樹林區{clean_loc}"
-    elif "新北" not in clean_loc:
-        query_addr = f"新北市{clean_loc}"
-    else:
-        query_addr = clean_loc
-
-    encoded_dest = quote(query_addr, safe="")
-    return f"https://www.google.com/maps/dir/?api=1&destination={encoded_dest}&travelmode=driving"
-
-def build_fire_alert_flex_message(incident: Dict[str, str]) -> Dict[str, Any]:
-    """
-    建立「樹林區消防火災即時快訊」的 LINE Flex Message 卡片結構，
-    包含紅色緊急標頭、結構化案情欄位，以及底部「一鍵開啟 Google 地圖導航」按鈕。
-    """
-    case_type = (incident.get("case_type") or "消防火警案件")[:60]
-    location = (incident.get("location") or "新北市樹林區（詳見官網）")[:120]
-    occur_time = (incident.get("occur_time") or "未標示時間")[:40]
-    unit = (incident.get("unit") or "新北市政府消防局")[:50]
-    status = (incident.get("status") or "處理中/已派遣")[:40]
-    case_id_display = (incident.get("case_id") or f"無官方案號 ({incident['unique_key']})")[:50]
-    detect_time = get_tw_now_str()
-
-    maps_nav_url = build_google_maps_nav_url(location)
-    alt_text = f"🚨【新北消防快訊｜樹林區】{case_type} - {location}"[:390]
-
-    bubble_contents: Dict[str, Any] = {
-        "type": "bubble",
-        "size": "mega",
-        "header": {
-            "type": "box",
-            "layout": "vertical",
-            "backgroundColor": "#D32F2F",
-            "paddingAll": "16px",
-            "contents": [
-                {
-                    "type": "box",
-                    "layout": "horizontal",
-                    "alignItems": "center",
-                    "contents": [
-                        {
-                            "type": "text",
-                            "text": "🚨 新北消防即時快訊",
-                            "color": "#FFFFFF",
-                            "weight": "bold",
-                            "size": "md",
-                            "flex": 1
-                        },
-                        {
-                            "type": "text",
-                            "text": "樹林區",
-                            "color": "#FFEBEE",
-                            "weight": "bold",
-                            "size": "sm",
-                            "align": "end",
-                            "flex": 0
-                        }
-                    ]
-                },
-                {
-                    "type": "text",
-                    "text": case_type,
-                    "color": "#FFFFFF",
-                    "weight": "bold",
-                    "size": "xl",
-                    "wrap": True,
-                    "margin": "sm"
-                }
-            ]
-        },
-        "body": {
-            "type": "box",
-            "layout": "vertical",
-            "spacing": "md",
-            "paddingAll": "16px",
-            "contents": [
-                # 發生地點區塊（醒目顯示）
-                {
-                    "type": "box",
-                    "layout": "vertical",
-                    "backgroundColor": "#FFF8F8",
-                    "cornerRadius": "8px",
-                    "paddingAll": "12px",
-                    "contents": [
-                        {
-                            "type": "text",
-                            "text": "📍 發生地點",
-                            "size": "xs",
-                            "color": "#B71C1C",
-                            "weight": "bold"
-                        },
-                        {
-                            "type": "text",
-                            "text": location,
-                            "size": "md",
-                            "color": "#111111",
-                            "weight": "bold",
-                            "wrap": True,
-                            "margin": "xs"
-                        }
-                    ]
-                },
-                {"type": "separator", "color": "#EEEEEE"},
-                # 詳細資訊清單
-                {
-                    "type": "box",
-                    "layout": "vertical",
-                    "spacing": "sm",
-                    "contents": [
-                        {
-                            "type": "box",
-                            "layout": "baseline",
-                            "spacing": "sm",
-                            "contents": [
-                                {"type": "text", "text": "發生時間", "color": "#888888", "size": "sm", "flex": 2},
-                                {"type": "text", "text": occur_time, "color": "#222222", "size": "sm", "flex": 5, "wrap": True}
-                            ]
-                        },
-                        {
-                            "type": "box",
-                            "layout": "baseline",
-                            "spacing": "sm",
-                            "contents": [
-                                {"type": "text", "text": "派遣單位", "color": "#888888", "size": "sm", "flex": 2},
-                                {"type": "text", "text": unit, "color": "#222222", "size": "sm", "flex": 5, "wrap": True}
-                            ]
-                        },
-                        {
-                            "type": "box",
-                            "layout": "baseline",
-                            "spacing": "sm",
-                            "contents": [
-                                {"type": "text", "text": "目前狀態", "color": "#888888", "size": "sm", "flex": 2},
-                                {"type": "text", "text": status, "color": "#D32F2F", "weight": "bold", "size": "sm", "flex": 5, "wrap": True}
-                            ]
-                        },
-                        {
-                            "type": "box",
-                            "layout": "baseline",
-                            "spacing": "sm",
-                            "contents": [
-                                {"type": "text", "text": "案件編號", "color": "#888888", "size": "sm", "flex": 2},
-                                {"type": "text", "text": case_id_display, "color": "#555555", "size": "xs", "flex": 5, "wrap": True}
-                            ]
-                        }
-                    ]
-                },
-                {"type": "separator", "color": "#EEEEEE"},
-                {
-                    "type": "text",
-                    "text": f"⏱️ 系統偵測時間：{detect_time}",
-                    "size": "xxs",
-                    "color": "#999999",
-                    "align": "end"
-                }
-            ]
-        },
-        "footer": {
-            "type": "box",
-            "layout": "vertical",
-            "spacing": "sm",
-            "paddingAll": "14px",
-            "contents": [
-                {
-                    "type": "button",
-                    "style": "primary",
-                    "color": "#1A73E8",
-                    "height": "sm",
-                    "action": {
-                        "type": "uri",
-                        "label": "🗺️ 一鍵開啟 Google 地圖導航",
-                        "uri": maps_nav_url
-                    }
-                },
-                {
-                    "type": "button",
-                    "style": "secondary",
-                    "height": "sm",
-                    "action": {
-                        "type": "uri",
-                        "label": "🌐 查看新北災訊E點通官網",
-                        "uri": "https://e.ntpc.gov.tw/news-info/rescue"
-                    }
-                }
-            ]
-        }
-    }
-
-    return {
-        "type": "flex",
-        "altText": alt_text,
-        "contents": bubble_contents
-    }
-
-def build_system_error_flex_message(error_summary: str, detail_trace: str) -> Dict[str, Any]:
-    """建立「系統異常通知」的 LINE Flex Message 警示卡片"""
-    occur_at = get_tw_now_str()
-    summary_text = (error_summary or "未知系統錯誤")[:200]
-    trace_text = (detail_trace or "無詳細堆疊資訊")[:350]
-
-    bubble_contents: Dict[str, Any] = {
-        "type": "bubble",
-        "size": "mega",
-        "header": {
-            "type": "box",
-            "layout": "vertical",
-            "backgroundColor": "#E65100",
-            "paddingAll": "14px",
-            "contents": [
-                {
-                    "type": "text",
-                    "text": "⚠️ 樹林消防監控系統異常通知",
-                    "color": "#FFFFFF",
-                    "weight": "bold",
-                    "size": "md"
-                }
-            ]
-        },
-        "body": {
-            "type": "box",
-            "layout": "vertical",
-            "spacing": "sm",
-            "paddingAll": "16px",
-            "contents": [
-                {
-                    "type": "text",
-                    "text": f"發生時間：{occur_at}",
-                    "size": "xs",
-                    "color": "#777777"
-                },
-                {
-                    "type": "text",
-                    "text": summary_text,
-                    "size": "sm",
-                    "weight": "bold",
-                    "color": "#BF360C",
-                    "wrap": True
-                },
-                {"type": "separator", "margin": "sm"},
-                {
-                    "type": "text",
-                    "text": trace_text,
-                    "size": "xxs",
-                    "color": "#444444",
-                    "wrap": True,
-                    "margin": "sm"
-                }
-            ]
-        },
-        "footer": {
-            "type": "box",
-            "layout": "vertical",
-            "paddingAll": "12px",
-            "contents": [
-                {
-                    "type": "button",
-                    "style": "secondary",
-                    "height": "sm",
-                    "action": {
-                        "type": "uri",
-                        "label": "🌐 手動開啟新北災訊E點通",
-                        "uri": "https://e.ntpc.gov.tw/news-info/rescue"
-                    }
-                }
-            ]
-        }
-    }
-
-    return {
-        "type": "flex",
-        "altText": f"⚠️【樹林消防監控系統異常】{summary_text}"[:390],
-        "contents": bubble_contents
-    }
-
-def send_line_push(to_id: str, message_obj: Dict[str, Any]) -> bool:
-    """
-    透過 LINE Messaging API 發送 Push Message（支援 Flex Message 卡片物件）。
-    回傳 True 代表 HTTP 200 推播成功；False 代表失敗（將保留案件供下次重試）。
-    """
-    if not LINE_CHANNEL_ACCESS_TOKEN or not to_id:
-        logger.error("缺少 LINE_CHANNEL_ACCESS_TOKEN 或目標接收者 ID，無法發送 LINE 推播。")
-        return False
-
-    headers = {
-        "Content-Type": "application/json",
-        "Authorization": f"Bearer {LINE_CHANNEL_ACCESS_TOKEN}"
-    }
-    payload = {
-        "to": to_id,
-        "messages": [message_obj]
-    }
-
-    try:
-        resp = requests.post(LINE_PUSH_API, headers=headers, json=payload, timeout=15)
-        if resp.status_code == 200:
-            return True
-        else:
-            logger.error(f"LINE API 回傳非預期狀態碼 {resp.status_code}: {resp.text}")
-            return False
-    except requests.exceptions.RequestException as e:
-        logger.error(f"呼叫 LINE Messaging API 發生網路例外: {e}")
-        return False
-
-def notify_system_error(error_summary: str, detail_trace: str = "") -> None:
-    """當爬蟲或系統發生異常時，發送系統異常告警至管理員 LINE（具備冷卻機制防洗版）"""
-    state = load_json_file(STATE_FILE, {"consecutive_failures": 0, "last_alert_time": ""})
-    now = datetime.now(TW_TZ)
-
-    # 檢查距離上次系統告警是否已超過 30 分鐘（避免每 5 分鐘連續洗版）
-    last_alert_str = state.get("last_alert_time", "")
-    should_send = True
-    if last_alert_str:
-        try:
-            last_alert_dt = datetime.strptime(last_alert_str, "%Y-%m-%d %H:%M:%S").replace(tzinfo=TW_TZ)
-            if (now - last_alert_dt).total_seconds() < 1800:
-                should_send = False
-                logger.info("系統異常告警處於 30 分鐘冷卻期內，僅寫入 logs/error.log，暫不重複推播。")
-        except ValueError:
-            pass
-
-    if should_send and LINE_ADMIN_ID:
-        error_flex_msg = build_system_error_flex_message(error_summary, detail_trace)
-        if send_line_push(LINE_ADMIN_ID, error_flex_msg):
-            state["last_alert_time"] = get_tw_now_str()
-            save_json_file(STATE_FILE, state)
-
-# =================================================================# 案件唯一識別碼與資料解析邏輯# =================================================================def generate_case_unique_key(
-    case_id: Optional[str],
-    occur_time: str,
-    location: str,
-    case_type: str
-) -> str:
-    """
-    產生案件唯一識別碼：
-    1. 優先使用網站提供的案件唯一編號 (case_id)。
-    2. 若無案件編號，則使用「發生時間＋案件地點＋案件類型」組合生成穩定識別碼。
-    """
-    clean_id = str(case_id).strip() if case_id else ""
-    # 排除無意義的佔位字串
-    if clean_id and clean_id.lower() not in ("none", "null", "nan", "0", "-", "無"):
-        return f"ID_{clean_id}"
-
-    # 組合識別：「發生時間＋案件地點＋案件類型」
-    norm_time = re.sub(r"\s+", " ", occur_time.strip())
-    norm_loc = re.sub(r"\s+", "", location.strip())
-    norm_type = re.sub(r"\s+", "", case_type.strip())
-    raw_combo = f"{norm_time}|{norm_loc}|{norm_type}"
-
-    digest = hashlib.sha256(raw_combo.encode("utf-8")).hexdigest()[:16]
-    return f"HASH_{digest}"
-
-def is_shulin_fire_incident(location: str, case_type: str, raw_text: str = "") -> bool:
-    """判斷案件是否位於「新北市樹林區」且屬於消防火災相關事故"""
-    combined = f"{location} {case_type} {raw_text}"
-
-    # 1. 區域判斷：必須包含「樹林區」或「樹林」
-    if TARGET_DISTRICT not in combined and "樹林" not in location:
-        return False
-
-    # 2. 排除純救護案件（避免一般救護車出勤造成頻繁干擾）
-    for ex_kw in EXCLUDE_KEYWORDS:
-        if ex_kw in case_type:
-            return False
-
-    # 3. 火災與消防類型關鍵字比對
-    for kw in FIRE_KEYWORDS:
-        if kw in combined:
-            return True
-
-    return False
-
-def extract_incidents_from_json_payloads(json_list: List[Any]) -> List[Dict[str, str]]:
-    """
-    遞迴掃描瀏覽器攔截到的 XHR/Fetch JSON 回應，自動識別並萃取災情/救援物件。
-    適應官方 API 欄位名稱可能的變動（如 caseNo, id, address, location, type, time 等）。
-    """
-    extracted = []
-
-    def walk(node: Any):
-        if isinstance(node, list):
-            for item in node:
-                walk(item)
-        elif isinstance(node, dict):
-            # 嘗試偵測是否為單筆災情案件字典
-            keys_lower = {k.lower(): k for k in node.keys()}
-            vals_str = " ".join(str(v) for v in node.values() if isinstance(v, (str, int, float)))
-
-            # 檢查是否包含地址/地點與時間或案類特徵
-            loc_val = ""
-            for cand in ["address", "location", "addr", "place", "地點", "發生地點", "位置", "dist"]:
-                for k_low, k_orig in keys_lower.items():
-                    if cand in k_low and node[k_orig]:
-                        loc_val += f" {node[k_orig]}"
-            loc_val = loc_val.strip()
-
-            type_val = ""
-            for cand in ["type", "category", "kind", "title", "name", "case_type", "案類", "類型", "災情類別", "項目"]:
-                for k_low, k_orig in keys_lower.items():
-                    if cand in k_low and node[k_orig]:
-                        type_val += f" {node[k_orig]}"
-            type_val = type_val.strip()
-
-            time_val = ""
-            for cand in ["time", "date", "created", "occur", "report", "時間", "受理時間", "發生時間"]:
-                for k_low, k_orig in keys_lower.items():
-                    if cand in k_low and node[k_orig]:
-                        time_val = str(node[k_orig]).strip()
-                        break
-                if time_val:
-                    break
-
-            id_val = ""
-            for cand in ["case_id", "caseid", "caseno", "case_no", "sno", "seq", "id", "編號", "案號"]:
-                for k_low, k_orig in keys_lower.items():
-                    if k_low == cand or k_low.endswith(cand):
-                        if node[k_orig] is not None:
-                            id_val = str(node[k_orig]).strip()
-                            break
-                if id_val:
-                    break
-
-            status_val = ""
-            for cand in ["status", "state", "進度", "狀態", "情形"]:
-                for k_low, k_orig in keys_lower.items():
-                    if cand in k_low and node[k_orig]:
-                        status_val = str(node[k_orig]).strip()
-                        break
-
-            unit_val = ""
-            for cand in ["unit", "dept", "team", "分隊", "派遣單位", "出勤單位"]:
-                for k_low, k_orig in keys_lower.items():
-                    if cand in k_low and node[k_orig]:
-                        unit_val = str(node[k_orig]).strip()
-                        break
-
-            # 若該字典具備地點或完整字串特徵，納入候選清單
-            if (loc_val or "樹林" in vals_str) and (type_val or time_val):
-                extracted.append({
-                    "case_id": id_val,
-                    "occur_time": time_val or "未標示時間",
-                    "location": loc_val or vals_str[:80],
-                    "case_type": type_val or "消防/災害案件",
-                    "status": status_val or "處理中/已派遣",
-                    "unit": unit_val or "新北市政府消防局",
-                    "raw_text": vals_str
-                })
-
-            # 繼續向下遞迴探索子節點
-            for v in node.values():
-                if isinstance(v, (dict, list)):
-                    walk(v)
-
-    walk(json_list)
-    return extracted
-
-def extract_incidents_from_html(html_content: str) -> List[Dict[str, str]]:
-    """
-    備援解析器：直接從 Playwright 渲染完成後的 DOM 結構（表格或卡片列表）萃取案件資訊。
-    """
-    soup = BeautifulSoup(html_content, "html.parser")
-    results = []
-
-    # 策略 A：掃描所有表格列 <tr>
-    for tr in soup.find_all("tr"):
-        cells = [td.get_text(" ", strip=True) for td in tr.find_all(["td", "th"])]
-        row_text = " | ".join(c for c in cells if c)
-        if TARGET_DISTRICT in row_text or "樹林" in row_text:
-            time_match = re.search(r"\d{2,4}[-/]\d{1,2}[-/]\d{1,2}\s+\d{1,2}:\d{2}(?::\d{2})?|\d{1,2}:\d{2}(?::\d{2})?", row_text)
-            occur_time = time_match.group(0) if time_match else "未標示時間"
-            loc = next((c for c in cells if "樹林" in c), row_text)
-            ctype = next((c for c in cells if any(k in c for k in FIRE_KEYWORDS)), "消防火警案件")
-            results.append({
-                "case_id": "",
-                "occur_time": occur_time,
-                "location": loc,
-                "case_type": ctype,
-                "status": "網站即時顯示",
-                "unit": "新北市政府消防局",
-                "raw_text": row_text
-            })
-
-    # 策略 B：掃描資訊卡片與列表項目 (div / li)
-    for block in soup.find_all(["div", "li", "article"]):
-        text = block.get_text(" ", strip=True)
-        # 避免抓到整個頁面外層大容器（限制字數在 15 ~ 350 字之間）
-        if 15 <= len(text) <= 350 and ("樹林區" in text):
-            time_match = re.search(r"\d{2,4}[-/]\d{1,2}[-/]\d{1,2}\s+\d{1,2}:\d{2}(?::\d{2})?|\d{1,2}:\d{2}(?::\d{2})?", text)
-            occur_time = time_match.group(0) if time_match else "未標示時間"
-            ctype = next((k for k in FIRE_KEYWORDS if k in text), "消防災害通報")
-            results.append({
-                "case_id": "",
-                "occur_time": occur_time,
-                "location": text[:100],
-                "case_type": ctype,
-                "status": "網站即時顯示",
-                "unit": "新北市政府消防局",
-                "raw_text": text
-            })
-
-    return results
-
-# =================================================================# 核心爬蟲引擎（Playwright 動態渲染 + 網路封包攔截）# =================================================================def fetch_ntpc_disaster_incidents() -> List[Dict[str, str]]:
-    """
-    啟動無頭 Chromium 瀏覽器造訪新北災訊E點通，
-    同步蒐集後端 API 回傳的 JSON 封包與前端渲染後的 HTML 內容。
-    """
-    captured_jsons: List[Any] = []
-    html_snapshots: List[str] = []
-
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        context = browser.new_context(
-            user_agent=(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/128.0.0.0 Safari/537.36"
-            ),
-            locale="zh-TW",
-            timezone_id="Asia/Taipei"
-        )
-        page = context.new_page()
-
-        # 監聽所有網路回應，攔截 JSON 格式的災情與救援 API 資料
-        def handle_response(response):
-            try:
-                content_type = response.headers.get("content-type", "").lower()
-                if "application/json" in content_type and response.status == 200:
-                    data = response.json()
-                    captured_jsons.append(data)
-            except Exception:
-                # 忽略非 JSON 或無法解析的靜態資源回應
-                pass
-
-        page.on("response", handle_response)
-
-        for url in TARGET_URLS:
-            try:
-                logger.info(f"正在連線擷取：{url}")
-                page.goto(url, wait_until="networkidle", timeout=45000)
-                # 額外等待 3 秒確保 SPA 前端非同步元件與地圖標記渲染完畢
-                page.wait_for_timeout(3000)
-                html_snapshots.append(page.content())
-            except PlaywrightTimeoutError:
-                logger.warning(f"頁面載入超時，嘗試抓取目前已渲染的畫面：{url}")
-                html_snapshots.append(page.content())
-            except Exception as e:
-                logger.error(f"造訪 {url} 時發生錯誤：{e}")
-                raise
-
-        browser.close()
-
-    # 1. 優先解析攔截到的 JSON API 資料
-    candidates = extract_incidents_from_json_payloads(captured_jsons)
-    logger.info(f"自 API JSON 封包解析出 {len(candidates)} 筆候選資料。")
-
-    # 2. 補充解析渲染後的 DOM 畫面
-    for html in html_snapshots:
-        dom_items = extract_incidents_from_html(html)
-        candidates.extend(dom_items)
-
-    # 3. 過濾出「新北市樹林區」且為「消防/火災事故」的案件，並進行當次內部去重
-    filtered_map: Dict[str, Dict[str, str]] = {}
-    for item in candidates:
-        if is_shulin_fire_incident(item["location"], item["case_type"], item.get("raw_text", "")):
-            unique_key = generate_case_unique_key(
-                case_id=item.get("case_id"),
-                occur_time=item.get("occur_time", ""),
-                location=item.get("location", ""),
-                case_type=item.get("case_type", "")
-            )
-            item["unique_key"] = unique_key
-            # 若同一執行週期同時從 JSON 與 DOM 抓到同案，保留資訊較完整的版本
-            if unique_key not in filtered_map or item.get("case_id"):
-                filtered_map[unique_key] = item
-
-    return list(filtered_map.values())
-
-# =================================================================# 主監控流程# =================================================================def run_monitor() -> None:
-    """主執行流程：抓資料 -> 比對去重 -> LINE Flex 卡片推播 -> 僅成功時寫入歷史紀錄"""
-    logger.info("=== 開始執行新北災訊E點通（樹林區消防火災）監控任務 ===")
-
-    # 載入歷史已通知紀錄與系統健康狀態
-    notified_history: Dict[str, Any] = load_json_file(HISTORY_FILE, {})
-    system_state: Dict[str, Any] = load_json_file(STATE_FILE, {"consecutive_failures": 0, "last_alert_time": ""})
-
-    try:
-        incidents = fetch_ntpc_disaster_incidents()
-        logger.info(f"篩選完成：共發現 {len(incidents)} 筆樹林區消防火災相關案件。")
-
-        # 抓取成功，重置連續失敗計數器
-        system_state["consecutive_failures"] = 0
-        system_state["last_success_time"] = get_tw_now_str()
-        save_json_file(STATE_FILE, system_state)
-
-        new_notified_count = 0
-        retry_pending_count = 0
-
-        for inc in incidents:
-            u_key = inc["unique_key"]
-
-            # 檢查是否已經成功推播過（重複通知排除）
-            if u_key in notified_history:
-                logger.info(f"案件已通知過，略過重複推播：[{u_key}] {inc['location']}")
-                continue
-
-            # 尚未通知的新案件（或上次推播失敗保留重試的案件）
-            logger.info(f"準備推播新案件 Flex 卡片：[{u_key}] {inc['case_type']} @ {inc['location']}")
-            flex_msg = build_fire_alert_flex_message(inc)
-            push_success = send_line_push(LINE_TARGET_ID, flex_msg)
-
-            if push_success:
-                # ★ 關鍵規則：LINE 推播成功，才將案件列為已通知並保存至 GitHub 歷史紀錄
-                notified_history[u_key] = {
-                    "unique_key": u_key,
-                    "case_id": inc.get("case_id", ""),
-                    "occur_time": inc.get("occur_time", ""),
-                    "location": inc.get("location", ""),
-                    "case_type": inc.get("case_type", ""),
-                    "status": inc.get("status", ""),
-                    "unit": inc.get("unit", ""),
-                    "notified_at": get_tw_now_str()
-                }
-                save_json_file(HISTORY_FILE, notified_history)
-                new_notified_count += 1
-                logger.info(f"✅ LINE Flex 卡片推播成功，已寫入歷史紀錄：[{u_key}]")
-            else:
-                # ★ 關鍵規則：推播失敗，不寫入 notified_history，保留供 5 分鐘後下一次重試
-                retry_pending_count += 1
-                logger.error(f"❌ LINE 推播失敗，案件 [{u_key}] 將保留至下次排程重試。")
-
-        logger.info(
-            f"=== 監控任務結束｜本次新增推播：{new_notified_count} 筆｜待下次重試：{retry_pending_count} 筆 ==="
-        )
-
-    except Exception as e:
-        err_trace = traceback.format_exc()
-        logger.error(f"監控任務發生未預期異常：{e}\n{err_trace}")
-
-        # 累計連續失敗次數，達 2 次以上（或重大程式錯誤）立即透過 LINE 發送系統異常通知
-        failures = system_state.get("consecutive_failures", 0) + 1
-        system_state["consecutive_failures"] = failures
-        system_state["last_error_time"] = get_tw_now_str()
-        save_json_file(STATE_FILE, system_state)
-
-        if failures >= 2:
-            notify_system_error(
-                error_summary=f"連續 {failures} 次抓取新北災訊E點通失敗 ({type(e).__name__}: {e})",
-                detail_trace=err_trace
-            )
-        # 拋出非零結束碼讓 GitHub Actions 標記該次執行為 Failed 便於追蹤
-        raise SystemExit(1)
+run-monitor:
+runs-on: ubuntu-latest
+steps:
+- name: Checkout code
+uses: actions/checkout@v4
+
+- name: Set up Python
+uses: actions/setup-python@v5
+with:
+python-version: '3.11'
+
+- name: Install dependencies
+run: |
+pip install playwright requests
+playwright install chromium
+
+- name: Run Shulin Fire Monitor
+env:
+LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
+run: |
+cat << 'EOF' > monitor.py
+import os
+import json
+import hashlib
+import requests
+from playwright.sync_api import sync_playwright
+
+TARGET_URL = "https://" + "e.ntpc.gov.tw/news-info/rescue"
+HISTORY_FILE = "seen_cases.json"
+KEYWORDS = ["火災", "火警", "瓦斯", "爆炸", "一氧化碳"]
+TARGET_DISTRICTS = ["樹林區", "樹林"]
+
+LINE_TOKEN = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN")
+LINE_USER_ID = os.environ.get("LINE_USER_ID")
+
+def load_history():
+if os.path.exists(HISTORY_FILE):
+with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+return json.load(f)
+return []
+
+def save_history(history):
+with open(HISTORY_FILE, "w", encoding="utf-8") as f:
+json.dump(history[-200:], f, ensure_ascii=False, indent=2)
+
+def send_line_message(text):
+if not LINE_TOKEN or not LINE_USER_ID:
+print("Missing LINE secrets, skip sending.")
+return
+url = "https://" + "api.line.me/v2/bot/message/push"
+headers = {
+"Content-Type": "application/json",
+"Authorization": f"Bearer {LINE_TOKEN}"
+}
+payload = {
+"to": LINE_USER_ID,
+"messages": [{"type": "text", "text": text}]
+}
+resp = requests.post(url, headers=headers, json=payload)
+print(f"LINE status: {resp.status_code}, {resp.text}")
+
+def fetch_rescue_cases():
+cases = []
+with sync_playwright() as p:
+browser = p.chromium.launch(headless=True)
+page = browser.new_page()
+page.goto(TARGET_URL, wait_until="networkidle", timeout=60000)
+page.wait_for_timeout(5000)
+items = page.locator("li, tr, .list-item, .card").all_inner_texts()
+for raw_text in items:
+clean_text = " ".join(raw_text.split())
+if len(clean_text) > 10 and ("區" in clean_text) and any(k in clean_text for k in ["救護", "火災", "火警", "救助", "其他", "派遣", "結案"]):
+cases.append(clean_text)
+browser.close()
+return list(dict.fromkeys(cases))
+
+def main():
+history = load_history()
+current_cases = fetch_rescue_cases()
+print(f"Scanned {len(current_cases)} items.")
+
+new_alerts = []
+for case in current_cases:
+case_id = hashlib.md5(case.encode("utf-8")).hexdigest()
+if case_id in history:
+continue
+history.append(case_id)
+if KEYWORDS and not any(kw in case for kw in KEYWORDS):
+continue
+if TARGET_DISTRICTS and not any(dist in case for dist in TARGET_DISTRICTS):
+continue
+new_alerts.append(case)
+
+if new_alerts:
+msg = "🚨 【樹林區消防即時警報】\n\n" + "\n---\n".join(new_alerts) + f"\n\n查看詳情：{TARGET_URL}"
+send_line_message(msg)
+else:
+print("No new matching cases in Shulin.")
+
+save_history(history)
 
 if __name__ == "__main__":
-    run_monitor()
+main()
+EOF
+python monitor.py
+
+- name: Update seen cases
+run: |
+git config --local user.email "action@github.com"
+git config --local user.name "GitHub Action"
+git add seen_cases.json
+git diff --quiet && git diff --staged --quiet || (git commit -m "Update seen cases" && git push)
+已讀
+上午 12:21
+name: Shulin Fire Monitor
+
+on:
+schedule:
+- cron: '*/5 * * * *'
+workflow_dispatch:
+
+permissions:
+contents: write
+
+jobs:
+run-monitor:
+runs-on: ubuntu-latest
+steps:
+- name: Checkout code
+uses: actions/checkout@v4
+
+- name: Set up Python
+uses: actions/setup-python@v5
+with:
+python-version: '3.11'
+
+- name: Install dependencies
+run: |
+pip install playwright requests
+playwright install chromium
+
+- name: Run Shulin Fire Monitor
+env:
+LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
+run: |
+cat << 'EOF' > monitor.py
+import os
+import json
+import hashlib
+import requests
+from playwright.sync_api import sync_playwright
+
+TARGET_URL = "https://" + "e.ntpc.gov.tw/news-info/rescue"
+HISTORY_FILE = "seen_cases.json"
+KEYWORDS = ["火災", "火警", "瓦斯", "爆炸", "一氧化碳"]
+TARGET_DISTRICTS = ["樹林區", "樹林"]
+
+LINE_TOKEN = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN")
+LINE_USER_ID = os.environ.get("LINE_USER_ID")
+
+def load_history():
+if os.path.exists(HISTORY_FILE):
+with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+return json.load(f)
+return []
+
+def save_history(history):
+with open(HISTORY_FILE, "w", encoding="utf-8") as f:
+json.dump(history[-200:], f, ensure_ascii=False, indent=2)
+
+def send_line_message(text):
+if not LINE_TOKEN or not LINE_USER_ID:
+print("Missing LINE secrets, skip sending.")
+return
+url = "https://" + "api.line.me/v2/bot/message/push"
+headers = {
+"Content-Type": "application/json",
+"Authorization": f"Bearer {LINE_TOKEN}"
+}
+payload = {
+"to": LINE_USER_ID,
+"messages": [{"type": "text", "text": text}]
+}
+resp = requests.post(url, headers=headers, json=payload)
+print(f"LINE status: {resp.status_code}, {resp.text}")
+
+def fetch_rescue_cases():
+cases = []
+with sync_playwright() as p:
+browser = p.chromium.launch(headless=True)
+page = browser.new_page()
+page.goto(TARGET_URL, wait_until="networkidle", timeout=60000)
+page.wait_for_timeout(5000)
+items = page.locator("li, tr, .list-item, .card").all_inner_texts()
+for raw_text in items:
+clean_text = " ".join(raw_text.split())
+if len(clean_text) > 10 and ("區" in clean_text) and any(k in clean_text for k in ["救護", "火災", "火警", "救助", "其他", "派遣", "結案"]):
+cases.append(clean_text)
+browser.close()
+return list(dict.fromkeys(cases))
+
+def main():
+history = load_history()
+current_cases = fetch_rescue_cases()
+print(f"Scanned {len(current_cases)} items.")
+
+new_alerts = []
+for case in current_cases:
+case_id = hashlib.md5(case.encode("utf-8")).hexdigest()
+if case_id in history:
+continue
+history.append(case_id)
+if KEYWORDS and not any(kw in case for kw in KEYWORDS):
+continue
+if TARGET_DISTRICTS and not any(dist in case for dist in TARGET_DISTRICTS):
+continue
+new_alerts.append(case)
+
+if new_alerts:
+msg = "🚨 【樹林區消防即時警報】\n\n" + "\n---\n".join(new_alerts) + f"\n\n查看詳情：{TARGET_URL}"
+send_line_message(msg)
+else:
+print("No new matching cases in Shulin.")
+
+save_history(history)
+
+if __name__ == "__main__":
+main()
+EOF
+python monitor.py
+
+- name: Update seen cases
+run: |
+git config --local user.email "action@github.com"
+git config --local user.name "GitHub Action"
+git add seen_cases.json
+git diff --quiet && git diff --staged --quiet || (git commit -m "Update seen cases" && git push)
+已讀
+上午 12:25
+今天
 
 
