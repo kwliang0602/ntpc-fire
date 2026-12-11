@@ -1,255 +1,58 @@
 name: Shulin Fire Monitor
-
 on:
 schedule:
 - cron: '*/5 * * * *'
 workflow_dispatch:
-
 permissions:
 contents: write
-
 jobs:
-run-monitor:
+run:
 runs-on: ubuntu-latest
 steps:
-- name: Checkout code
-uses: actions/checkout@v4
-
-- name: Set up Python
-uses: actions/setup-python@v5
+- uses: actions/checkout@v4
+- uses: actions/setup-python@v5
 with:
 python-version: '3.11'
-
-- name: Install dependencies
-run: |
-pip install playwright requests
-playwright install chromium
-
-- name: Run Shulin Fire Monitor
-env:
+- run: pip install playwright requests && playwright install chromium
+- env:
 LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
 LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
 run: |
-cat << 'EOF' > monitor.py
-import os
-import json
-import hashlib
-import requests
+cat << 'EOF' > run.py
+import os, json, hashlib, requests
 from playwright.sync_api import sync_playwright
-
-TARGET_URL = "https://" + "e.ntpc.gov.tw/news-info/rescue"
-HISTORY_FILE = "seen_cases.json"
-KEYWORDS = ["火災", "火警", "瓦斯", "爆炸", "一氧化碳"]
-TARGET_DISTRICTS = ["樹林區", "樹林"]
-
-LINE_TOKEN = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN")
-LINE_USER_ID = os.environ.get("LINE_USER_ID")
-
-def load_history():
-if os.path.exists(HISTORY_FILE):
-with open(HISTORY_FILE, "r", encoding="utf-8") as f:
-return json.load(f)
-return []
-
-def save_history(history):
-with open(HISTORY_FILE, "w", encoding="utf-8") as f:
-json.dump(history[-200:], f, ensure_ascii=False, indent=2)
-
-def send_line_message(text):
-if not LINE_TOKEN or not LINE_USER_ID:
-print("Missing LINE secrets, skip sending.")
-return
-url = "https://" + "api.line.me/v2/bot/message/push"
-headers = {
-"Content-Type": "application/json",
-"Authorization": f"Bearer {LINE_TOKEN}"
-}
-payload = {
-"to": LINE_USER_ID,
-"messages": [{"type": "text", "text": text}]
-}
-resp = requests.post(url, headers=headers, json=payload)
-print(f"LINE status: {resp.status_code}, {resp.text}")
-
-def fetch_rescue_cases():
-cases = []
+URL = "https://" + "e.ntpc.gov.tw/news-info/rescue"
+FILE = "seen_cases.json"
+KW = ["火災", "火警", "瓦斯", "爆炸", "一氧化碳"]
+DIST = ["樹林區", "樹林"]
+TOKEN = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN")
+UID = os.environ.get("LINE_USER_ID")
+h = json.load(open(FILE, encoding="utf-8")) if os.path.exists(FILE) else []
+out = []
 with sync_playwright() as p:
-browser = p.chromium.launch(headless=True)
-page = browser.new_page()
-page.goto(TARGET_URL, wait_until="networkidle", timeout=60000)
-page.wait_for_timeout(5000)
-items = page.locator("li, tr, .list-item, .card").all_inner_texts()
-for raw_text in items:
-clean_text = " ".join(raw_text.split())
-if len(clean_text) > 10 and ("區" in clean_text) and any(k in clean_text for k in ["救護", "火災", "火警", "救助", "其他", "派遣", "結案"]):
-cases.append(clean_text)
-browser.close()
-return list(dict.fromkeys(cases))
-
-def main():
-history = load_history()
-current_cases = fetch_rescue_cases()
-print(f"Scanned {len(current_cases)} items.")
-
-new_alerts = []
-for case in current_cases:
-case_id = hashlib.md5(case.encode("utf-8")).hexdigest()
-if case_id in history:
-continue
-history.append(case_id)
-if KEYWORDS and not any(kw in case for kw in KEYWORDS):
-continue
-if TARGET_DISTRICTS and not any(dist in case for dist in TARGET_DISTRICTS):
-continue
-new_alerts.append(case)
-
-if new_alerts:
-msg = "🚨 【樹林區消防即時警報】\n\n" + "\n---\n".join(new_alerts) + f"\n\n查看詳情：{TARGET_URL}"
-send_line_message(msg)
-else:
-print("No new matching cases in Shulin.")
-
-save_history(history)
-
-if __name__ == "__main__":
-main()
+b = p.chromium.launch(headless=True)
+pg = b.new_page()
+pg.goto(URL, wait_until="networkidle", timeout=60000)
+pg.wait_for_timeout(5000)
+for t in pg.locator("li, tr, .list-item, .card").all_inner_texts():
+c = " ".join(t.split())
+if len(c) > 10 and "區" in c and any(k in c for k in ["救護", "火災", "火警", "救助", "其他", "派遣", "結案"]):
+out.append(c)
+b.close()
+alerts = []
+for c in dict.fromkeys(out):
+cid = hashlib.md5(c.encode("utf-8")).hexdigest()
+if cid in h: continue
+h.append(cid)
+if any(k in c for k in KW) and any(d in c for d in DIST):
+alerts.append(c)
+json.dump(h[-200:], open(FILE, "w", encoding="utf-8"), ensure_ascii=False)
+if alerts and TOKEN and UID:
+requests.post("https://" + "api.line.me/v2/bot/message/push", headers={"Authorization": f"Bearer {TOKEN}"}, json={"to": UID, "messages": [{"type": "text", "text": "🚨 【樹林區消防警報】\n\n" + "\n---\n".join(alerts) + f"\n\n{URL}"}]})
 EOF
-python monitor.py
-
-- name: Update seen cases
-run: |
+python run.py
+- run: |
 git config --local user.email "action@github.com"
 git config --local user.name "GitHub Action"
 git add seen_cases.json
-git diff --quiet && git diff --staged --quiet || (git commit -m "Update seen cases" && git push)
-已讀
-上午 12:21
-name: Shulin Fire Monitor
-
-on:
-schedule:
-- cron: '*/5 * * * *'
-workflow_dispatch:
-
-permissions:
-contents: write
-
-jobs:
-run-monitor:
-runs-on: ubuntu-latest
-steps:
-- name: Checkout code
-uses: actions/checkout@v4
-
-- name: Set up Python
-uses: actions/setup-python@v5
-with:
-python-version: '3.11'
-
-- name: Install dependencies
-run: |
-pip install playwright requests
-playwright install chromium
-
-- name: Run Shulin Fire Monitor
-env:
-LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
-LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
-run: |
-cat << 'EOF' > monitor.py
-import os
-import json
-import hashlib
-import requests
-from playwright.sync_api import sync_playwright
-
-TARGET_URL = "https://" + "e.ntpc.gov.tw/news-info/rescue"
-HISTORY_FILE = "seen_cases.json"
-KEYWORDS = ["火災", "火警", "瓦斯", "爆炸", "一氧化碳"]
-TARGET_DISTRICTS = ["樹林區", "樹林"]
-
-LINE_TOKEN = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN")
-LINE_USER_ID = os.environ.get("LINE_USER_ID")
-
-def load_history():
-if os.path.exists(HISTORY_FILE):
-with open(HISTORY_FILE, "r", encoding="utf-8") as f:
-return json.load(f)
-return []
-
-def save_history(history):
-with open(HISTORY_FILE, "w", encoding="utf-8") as f:
-json.dump(history[-200:], f, ensure_ascii=False, indent=2)
-
-def send_line_message(text):
-if not LINE_TOKEN or not LINE_USER_ID:
-print("Missing LINE secrets, skip sending.")
-return
-url = "https://" + "api.line.me/v2/bot/message/push"
-headers = {
-"Content-Type": "application/json",
-"Authorization": f"Bearer {LINE_TOKEN}"
-}
-payload = {
-"to": LINE_USER_ID,
-"messages": [{"type": "text", "text": text}]
-}
-resp = requests.post(url, headers=headers, json=payload)
-print(f"LINE status: {resp.status_code}, {resp.text}")
-
-def fetch_rescue_cases():
-cases = []
-with sync_playwright() as p:
-browser = p.chromium.launch(headless=True)
-page = browser.new_page()
-page.goto(TARGET_URL, wait_until="networkidle", timeout=60000)
-page.wait_for_timeout(5000)
-items = page.locator("li, tr, .list-item, .card").all_inner_texts()
-for raw_text in items:
-clean_text = " ".join(raw_text.split())
-if len(clean_text) > 10 and ("區" in clean_text) and any(k in clean_text for k in ["救護", "火災", "火警", "救助", "其他", "派遣", "結案"]):
-cases.append(clean_text)
-browser.close()
-return list(dict.fromkeys(cases))
-
-def main():
-history = load_history()
-current_cases = fetch_rescue_cases()
-print(f"Scanned {len(current_cases)} items.")
-
-new_alerts = []
-for case in current_cases:
-case_id = hashlib.md5(case.encode("utf-8")).hexdigest()
-if case_id in history:
-continue
-history.append(case_id)
-if KEYWORDS and not any(kw in case for kw in KEYWORDS):
-continue
-if TARGET_DISTRICTS and not any(dist in case for dist in TARGET_DISTRICTS):
-continue
-new_alerts.append(case)
-
-if new_alerts:
-msg = "🚨 【樹林區消防即時警報】\n\n" + "\n---\n".join(new_alerts) + f"\n\n查看詳情：{TARGET_URL}"
-send_line_message(msg)
-else:
-print("No new matching cases in Shulin.")
-
-save_history(history)
-
-if __name__ == "__main__":
-main()
-EOF
-python monitor.py
-
-- name: Update seen cases
-run: |
-git config --local user.email "action@github.com"
-git config --local user.name "GitHub Action"
-git add seen_cases.json
-git diff --quiet && git diff --staged --quiet || (git commit -m "Update seen cases" && git push)
-已讀
-上午 12:25
-今天
-
-
+git diff --quiet && git diff --staged --quiet || (git commit -m "Update" && git push)
