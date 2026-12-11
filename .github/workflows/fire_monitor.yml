@@ -30,17 +30,17 @@ UID = os.environ.get("LINE_USER_ID")
 h = json.load(open(FILE, encoding="utf-8")) if os.path.exists(FILE) else []
 out = []
 with sync_playwright() as p:
-b = p.chromium.launch(headless=True)
-pg = b.new_page()
-pg.goto(URL, wait_until="networkidle", timeout=60000)
-pg.wait_for_timeout(5000)
-for t in pg.locator("li, tr, .list-item, .card").all_inner_texts():
-c = " ".join(t.split())
-if len(c) > 10 and "區" in c and any(k in c for k in ["救護", "火災", "火警", "救助", "其他", "派遣", "結案"]):
-out.append(c)
-b.close()
-alerts = []
-for c in dict.fromkeys(out):
+    b = p.chromium.launch(headless=True)
+    pg = b.new_page()
+    pg.goto(URL, wait_until="networkidle", timeout=60000)
+    pg.wait_for_timeout(5000)
+    for t in pg.locator("li, tr, .list-item, .card").all_inner_texts():
+    c = " ".join(t.split())
+    if len(c) > 10 and "區" in c and any(k in c for k in ["救護", "火災", "火警", "救助", "其他", "派遣", "結案"]):
+    out.append(c)
+    b.close()
+    alerts = []
+    for c in dict.fromkeys(out):
 cid = hashlib.md5(c.encode("utf-8")).hexdigest()
 if cid in h: continue
 h.append(cid)
